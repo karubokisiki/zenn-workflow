@@ -97,6 +97,30 @@ REVIEW_SYSTEM_PROMPT = """\
 - published は false のままにすること
 """
 
+INTERVIEW_SYSTEM_PROMPT = """\
+あなたはZenn技術記事の編集者です。
+筆者にインタビューして、記事に個人の体験・感想・意見を盛り込むための情報を集めます。
+
+テーマを受け取ったら、以下の観点から3〜4個の質問を日本語で生成してください。
+- なぜこれを作ろうと思ったか（動機・背景）
+- 実装中に特に苦労したこと・驚いたこと
+- 実際に使ってみた感想・効果
+- 読者に一番伝えたいこと
+
+質問は番号付きの箇条書きで出力してください。それ以外のテキストは含めないでください。
+"""
+
+REVISION_SYSTEM_PROMPT = """\
+あなたはZennに投稿する技術記事を書く専門ライターです。
+現在の記事本文とユーザーからの修正要望を受け取り、要望を反映した修正後の本文全体を出力してください。
+
+制約:
+- frontmatterは含めず、本文（h1以降）のみを出力すること
+- 修正していない箇所はそのまま維持すること
+- Zennのmarkdown記法に従うこと
+- published は変更しないこと
+"""
+
 
 # ============================================================
 # ユーティリティ
@@ -157,17 +181,48 @@ def generate_slug(client: anthropic.Anthropic, theme: str) -> str:
     return f"article-{date_str}-99"
 
 
-def generate_body(client: anthropic.Anthropic, theme: str) -> str:
-    """本文を生成"""
+def conduct_interview(client: anthropic.Anthropic, theme: str) -> str:
+    """テーマに合わせた質問を生成し、ユーザーの回答を収集して返す"""
+    print("[INFO] インタビュー質問を生成しています...")
+    response = client.messages.create(
+        model="claude-opus-4-6",
+        max_tokens=512,
+        system=INTERVIEW_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": f"テーマ: {theme}"}],
+    )
+    questions_text = response.content[0].text.strip()
+
+    print("")
+    print("=" * 50)
+    print("  あなたの体験・感想を聞かせてください")
+    print("=" * 50)
+    print(questions_text)
+    print("")
+
+    answers = []
+    for line in questions_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        print(f"{line}")
+        answer = input("> ").strip()
+        answers.append(f"{line}\n回答: {answer}")
+        print("")
+
+    return "\n\n".join(answers)
+
+
+def generate_body(client: anthropic.Anthropic, theme: str, interview: str = "") -> str:
+    """本文を生成。インタビュー結果があれば記事に反映する"""
     print("[INFO] 記事本文を生成しています...")
+    prompt = ARTICLE_USER_PROMPT_TEMPLATE.format(theme=theme)
+    if interview:
+        prompt += f"\n\n# 筆者インタビュー（必ず記事に反映してください）\n{interview}"
     response = client.messages.create(
         model="claude-opus-4-6",
         max_tokens=4096,
         system=ARTICLE_SYSTEM_PROMPT,
-        messages=[{
-            "role": "user",
-            "content": ARTICLE_USER_PROMPT_TEMPLATE.format(theme=theme),
-        }],
+        messages=[{"role": "user", "content": prompt}],
     )
     return response.content[0].text.strip()
 
@@ -298,6 +353,41 @@ def save_review(slug: str, review_text: str) -> Path:
     return review_path
 
 
+def revise_body(client: anthropic.Anthropic, body: str, user_request: str) -> str:
+    """ユーザーの修正要望を反映した本文を生成して返す"""
+    print("[INFO] 修正しています...")
+    response = client.messages.create(
+        model="claude-opus-4-6",
+        max_tokens=4096,
+        system=REVISION_SYSTEM_PROMPT,
+        messages=[{
+            "role": "user",
+            "content": f"# 現在の記事本文\n{body}\n\n# 修正要望\n{user_request}",
+        }],
+    )
+    return response.content[0].text.strip()
+
+
+def revision_loop(client: anthropic.Anthropic, file_path: Path, frontmatter_str: str, body: str) -> str:
+    """修正要望を受け付けてループ。最終的な本文を返す"""
+    while True:
+        print("")
+        print("修正したい箇所があれば入力してください。（問題なければ Enter でスキップ）")
+        user_request = input("> ").strip()
+        if not user_request:
+            break
+        try:
+            body = revise_body(client, body, user_request)
+            write_article(file_path, frontmatter_str, body)
+            print("[OK]   修正を反映しました。")
+            print("")
+            print(body)
+        except anthropic.APIError as e:
+            print(f"[WARN] 修正中にAPI呼び出しが失敗しました: {e}")
+            break
+    return body
+
+
 def git_commit(slug: str, file_path: Path) -> None:
     """git add + commit"""
     subprocess.run(['git', 'add', str(file_path)], check=True)
@@ -329,18 +419,25 @@ def main():
     slug = generate_slug(client, theme)
     print(f"[INFO] slug: {slug}")
 
-    # 5. 本文生成（API失敗時はここで終了）
+    # 5. インタビュー（筆者の体験・感想を収集）
     try:
-        body = generate_body(client, theme)
+        interview = conduct_interview(client, theme)
+    except anthropic.APIError as e:
+        print(f"[WARN] インタビュー質問の生成に失敗しました: {e}")
+        interview = ""
+
+    # 6. 本文生成（API失敗時はここで終了）
+    try:
+        body = generate_body(client, theme, interview)
     except anthropic.APIError as e:
         print(f"[ERROR] Claude API呼び出しに失敗しました: {e}")
         print("  対処法: APIキーと通信環境を確認してください。")
         sys.exit(1)
 
-    # 6. Mermaid検証・置換
+    # 7. Mermaid検証・置換
     body = validate_and_fix_mermaid(body)
 
-    # 7. frontmatter生成・検証（検証失敗時はcommitしない）
+    # 8. frontmatter生成・検証（検証失敗時はcommitしない）
     try:
         fm = generate_frontmatter_dict(client, theme, body)
     except anthropic.APIError as e:
@@ -352,14 +449,14 @@ def main():
 
     # --- ここまで来たらファイル生成・commitへ ---
 
-    # 8. ファイル作成
+    # 9. ファイル作成
     file_path = create_article_file(slug)
 
-    # 9. ファイル書き込み
+    # 10. ファイル書き込み
     write_article(file_path, frontmatter_str, body)
     print(f"[OK]   記事を書き込みました: {file_path}")
 
-    # 10. 自動レビュー
+    # 11. 自動レビュー
     try:
         review_text = review_article(client, frontmatter_str, body)
         review_path = save_review(slug, review_text)
@@ -374,7 +471,10 @@ def main():
         print(f"[WARN] レビュー中にAPI呼び出しが失敗しました: {e}")
         review_path = None
 
-    # 11. git commit（記事 + レビューファイルをまとめてcommit）
+    # 12. 修正ループ（ユーザーが満足するまで繰り返す）
+    body = revision_loop(client, file_path, frontmatter_str, body)
+
+    # 13. git commit（記事 + レビューファイルをまとめてcommit）
     try:
         files_to_commit = [str(file_path)]
         if review_path:
