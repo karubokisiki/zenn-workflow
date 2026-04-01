@@ -80,6 +80,7 @@ REVIEW_SYSTEM_PROMPT = """\
 5. 同じ内容の繰り返しがある → 削除する
 6. 技術的に不自然な表現・架空のコード例がある → 修正または注記を追加する
 7. Zenn記事として読みにくい文章がある → 整える
+8. client.messages.create() を使うコード例に system パラメータがない → 追加する（省略する場合は「# systemプロンプトは省略」などコメントを入れる）
 
 # 出力形式
 以下の形式で必ず出力すること：
@@ -314,13 +315,16 @@ def auto_fix_body(body: str, fm: dict) -> tuple[str, list[str]]:
             body = '\n'.join(lines[1:]).lstrip('\n')
             fixes.append(f"冒頭のh1見出し「{h1_text}」を削除（frontmatterのtitleと重複）")
 
-    # Mermaidブロック内の \n をスペースに置換、& を and に置換
+    # Mermaidブロック内の \n・<br/>・& を修正
     def fix_mermaid_content(match: re.Match) -> str:
-        content = match.group(1).replace('\\n', ' ').replace(' & ', ' and ')
+        content = match.group(1)
+        content = content.replace('\\n', ' ')
+        content = re.sub(r'<br\s*/?>', ' ', content)
+        content = content.replace(' & ', ' and ')
         return f"```mermaid\n{content}```"
     fixed_body = MERMAID_BLOCK_PATTERN.sub(fix_mermaid_content, body)
     if fixed_body != body:
-        fixes.append("Mermaidノードラベル内の \\n をスペースに、& を and に置換")
+        fixes.append("Mermaidノードラベル内の \\n・<br/>・& を修正")
         body = fixed_body
 
     return body, fixes
