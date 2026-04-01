@@ -97,19 +97,6 @@ REVIEW_SYSTEM_PROMPT = """\
 - published は false のままにすること
 """
 
-INTERVIEW_SYSTEM_PROMPT = """\
-あなたはZenn技術記事の編集者です。
-筆者にインタビューして、記事に個人の体験・感想・意見を盛り込むための情報を集めます。
-
-テーマを受け取ったら、以下の観点から3〜4個の質問を日本語で生成してください。
-- なぜこれを作ろうと思ったか（動機・背景）
-- 実装中に特に苦労したこと・驚いたこと
-- 実際に使ってみた感想・効果
-- 読者に一番伝えたいこと
-
-質問は番号付きの箇条書きで出力してください。それ以外のテキストは含めないでください。
-"""
-
 REVISION_SYSTEM_PROMPT = """\
 あなたはZennに投稿する技術記事を書く専門ライターです。
 現在の記事本文とユーザーからの修正要望を受け取り、要望を反映した修正後の本文全体を出力してください。
@@ -193,46 +180,13 @@ def load_project_context(project_path: Path) -> str:
     return content
 
 
-def conduct_interview(client: anthropic.Anthropic, theme: str) -> str:
-    """テーマに合わせた質問を生成し、ユーザーの回答を収集して返す"""
-    print("[INFO] インタビュー質問を生成しています...")
-    response = client.messages.create(
-        model="claude-opus-4-6",
-        max_tokens=512,
-        system=INTERVIEW_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": f"テーマ: {theme}"}],
-    )
-    questions_text = response.content[0].text.strip()
-
-    print("")
-    print("=" * 50)
-    print("  あなたの体験・感想を聞かせてください")
-    print("=" * 50)
-    print(questions_text)
-    print("")
-
-    answers = []
-    for line in questions_text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        print(f"{line}")
-        answer = input("> ").strip()
-        answers.append(f"{line}\n回答: {answer}")
-        print("")
-
-    return "\n\n".join(answers)
-
-
-def generate_body(client: anthropic.Anthropic, theme: str, interview: str = "", project_context: str = "") -> str:
-    """本文を生成。インタビュー結果・プロジェクト情報があれば記事に反映する"""
+def generate_body(client: anthropic.Anthropic, theme: str, project_context: str = "") -> str:
+    """本文を生成。プロジェクト情報があれば記事に反映する"""
     print("[INFO] 記事本文を生成しています...")
     context_section = ""
     if project_context:
         context_section = f"\n\n# プロジェクト情報（必ず記事の内容に反映してください）\n{project_context}"
     prompt = ARTICLE_USER_PROMPT_TEMPLATE.format(theme=theme, project_context=context_section)
-    if interview:
-        prompt += f"\n\n# 筆者インタビュー（必ず記事に反映してください）\n{interview}"
     response = client.messages.create(
         model="claude-opus-4-6",
         max_tokens=4096,
@@ -383,6 +337,22 @@ def revise_body(client: anthropic.Anthropic, body: str, user_request: str) -> st
     return response.content[0].text.strip()
 
 
+def open_zenn_preview() -> subprocess.Popen:
+    """npx zenn preview をバックグラウンドで起動してブラウザを開く"""
+    import time
+    import webbrowser
+    print("[INFO] Zenn プレビューを起動しています...")
+    proc = subprocess.Popen(
+        ['npx', 'zenn', 'preview'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(3)  # サーバー起動待ち
+    webbrowser.open("http://localhost:8000")
+    print("[OK]   ブラウザでプレビューを開きました: http://localhost:8000")
+    return proc
+
+
 def revision_loop(client: anthropic.Anthropic, file_path: Path, frontmatter_str: str, body: str) -> str:
     """修正要望を受け付けてループ。最終的な本文を返す"""
     while True:
@@ -440,16 +410,9 @@ def main():
     slug = generate_slug(client, theme)
     print(f"[INFO] slug: {slug}")
 
-    # 5. インタビュー（筆者の体験・感想を収集）
+    # 5. 本文生成（API失敗時はここで終了）
     try:
-        interview = conduct_interview(client, theme)
-    except anthropic.APIError as e:
-        print(f"[WARN] インタビュー質問の生成に失敗しました: {e}")
-        interview = ""
-
-    # 6. 本文生成（API失敗時はここで終了）
-    try:
-        body = generate_body(client, theme, interview, project_context)
+        body = generate_body(client, theme, project_context)
     except anthropic.APIError as e:
         print(f"[ERROR] Claude API呼び出しに失敗しました: {e}")
         print("  対処法: APIキーと通信環境を確認してください。")
@@ -492,10 +455,22 @@ def main():
         print(f"[WARN] レビュー中にAPI呼び出しが失敗しました: {e}")
         review_path = None
 
-    # 12. 修正ループ（ユーザーが満足するまで繰り返す）
+    # 12. Zenn プレビュー起動（修正ループ前にブラウザで確認できるようにする）
+    preview_proc = None
+    try:
+        preview_proc = open_zenn_preview()
+    except Exception as e:
+        print(f"[WARN] プレビューの起動に失敗しました: {e}")
+        print("  手動で起動してください: npx zenn preview")
+
+    # 13. 修正ループ（ユーザーが満足するまで繰り返す）
     body = revision_loop(client, file_path, frontmatter_str, body)
 
-    # 13. git commit（記事 + レビューファイルをまとめてcommit）
+    # プレビューサーバーを終了
+    if preview_proc:
+        preview_proc.terminate()
+
+    # 14. git commit（記事 + レビューファイルをまとめてcommit）
     try:
         files_to_commit = [str(file_path)]
         if review_path:

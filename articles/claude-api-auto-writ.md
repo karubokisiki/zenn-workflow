@@ -1,191 +1,188 @@
 ---
-title: "Claude APIで技術記事を自動生成するCLIツールを作ってみた"
+title: "めんどくさがりエンジニアがClaude APIで記事生成を自動化してみた"
 emoji: "🤖"
 type: "tech"
-topics: ["claudeapi", "python", "ai", "automation", "cli"]
+topics: ["claudeapi", "ai", "python", "automation", "zenn"]
 published: false
 ---
 
-# Claude APIで記事を自動生成してみた
+# Claude APIで記事生成を自動化してみた
 
 ## はじめに
 
-「ブログを書きたいけど、時間がない」——エンジニアなら誰しも感じたことがあるのではないでしょうか。
+エンジニアになってからZennの記事を読む機会がぐっと増えました。「自分もアウトプットしたいな」と思いつつ、**記事を書いたことが一度もない**まま時間だけが過ぎていく日々。
 
-私自身、技術的なアウトプットの重要性は理解しつつも、記事を1本書くのに数時間かかることがネックでした。そこで、**Claude APIを使って記事の下書きを自動生成するCLIツール**を作ってみました。
+正直に言うと、めんどくさがりな性格です。
 
-キーワードとターゲット読者を入力するだけで、構成案の作成からMarkdown形式の記事生成までを一気通貫で行います。
+だったら「記事作成そのものを自動化してしまえばいいのでは？」という、エンジニアらしい（怠惰な）発想から、Claude APIを使った記事生成の仕組みを作ってみました。
 
-## 全体構成
+本記事では、その実装過程と、実際にやってみて分かったことを共有します。
 
-今回作成したツールの処理フローは以下の通りです。
+---
+
+## 全体の処理フロー
+
+まず、今回作った仕組みの全体像です。
 
 ```mermaid
 flowchart TD
-    A[ユーザー入力] -->|キーワード・ターゲット読者| B[構成案の生成]
-    B -->|Claude API 1回目| C[構成案 JSON]
-    C --> D[セクションごとに記事生成]
-    D -->|Claude API 2回目以降| E[各セクションのMarkdown]
-    E --> F[結合・整形]
-    F --> G[Markdownファイル出力]
+    A[テーマ・キーワードを入力] --> B[インタビュー生成]
+    B --> C[筆者がインタビューに回答]
+    C --> D[システムプロンプト + インタビュー結果を組み立て]
+    D --> E[Claude API呼び出し]
+    E --> F[Markdown形式の記事を生成]
+    F --> G[人間がレビュー・手直し]
+    G --> H[Zennに公開]
 
-    style A fill:#e8f5e9
-    style G fill:#e3f2fd
+    style A fill:#f9f,stroke:#333
+    style C fill:#ff9,stroke:#333
+    style G fill:#ff9,stroke:#333
+    style H fill:#9f9,stroke:#333
 ```
 
-ポイントは**2段階でAPIを呼び出す**設計にしたことです。1回のプロンプトで全文を生成すると内容が薄くなりがちだったため、まず構成案を作り、次にセクション単位で本文を生成する方式にしました。
+ポイントは、**完全自動ではなく「人間が介在するステップ」を意図的に残している**ことです。後述しますが、AIに丸投げすると想定外の内容が混ざるリスクがあるため、インタビュー回答とレビューは人間が担当します。
 
-## 技術スタック
-
-- **Python 3.12**
-- **Anthropic Python SDK** (`anthropic` パッケージ)
-- **Claude 3.5 Sonnet** (`claude-3-5-sonnet-20241022`)
+---
 
 ## 実装のポイント
 
-### 1. 構成案の生成
+### 1. Claude APIの基本的な呼び出し
 
-まず、ユーザーの入力からJSON形式の構成案を生成します。
+Python + `anthropic` ライブラリを使いました。
 
 ```python
 import anthropic
-import json
 
-client = anthropic.Anthropic()
+client = anthropic.Anthropic(api_key="your-api-key")
 
-def generate_outline(keyword: str, target: str) -> dict:
-    """キーワードとターゲットから構成案をJSON形式で生成する"""
-    prompt = f"""
-以下の条件で技術記事の構成案をJSON形式で出力してください。
-
-キーワード: {keyword}
-ターゲット読者: {target}
-
-出力形式:
-{{
-  "title": "記事タイトル",
-  "sections": [
-    {{"heading": "見出し", "description": "そのセクションで書く内容の概要"}}
-  ]
-}}
-"""
+def generate_article(system_prompt: str, user_prompt: str) -> str:
     message = client.messages.create(
-        model="claude-3-5-sonnet-20241022",
-        max_tokens=1024,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    # レスポンスからJSONを抽出
-    raw_text = message.content[0].text
-    return json.loads(raw_text)
-```
-
-### 2. セクション単位の本文生成
-
-構成案の各セクションに対して、個別にAPIを呼び出します。
-
-```python
-def generate_section(title: str, heading: str, description: str) -> str:
-    """1セクション分の本文をMarkdownで生成する"""
-    prompt = f"""
-あなたは技術記事ライターです。
-記事タイトル「{title}」の中の「{heading}」セクションを執筆してください。
-
-このセクションの内容: {description}
-
-制約:
-- Markdown形式で出力
-- 300〜500字程度
-- 具体例やコードを含めること
-"""
-    message = client.messages.create(
-        model="claude-3-5-sonnet-20241022",
-        max_tokens=2048,
-        messages=[{"role": "user", "content": prompt}],
+        model="claude-sonnet-4-20250514",
+        max_tokens=4096,
+        system=system_prompt,
+        messages=[
+            {"role": "user", "content": user_prompt}
+        ]
     )
     return message.content[0].text
 ```
 
-### 3. 結合して出力
+### 2. システムプロンプトの設計
 
-最後に全セクションを結合し、Markdownファイルとして書き出します。
+ここが一番重要です。記事の品質はプロンプトでほぼ決まります。
 
 ```python
-def build_article(keyword: str, target: str) -> str:
-    outline = generate_outline(keyword, target)
-    title = outline["title"]
-    parts = [f"# {title}\n"]
-
-    for section in outline["sections"]:
-        body = generate_section(title, section["heading"], section["description"])
-        parts.append(f"## {section['heading']}\n\n{body}\n")
-
-    return "\n".join(parts)
-
-# 実行
-article = build_article("Docker入門", "プログラミング初心者")
-with open("output.md", "w") as f:
-    f.write(article)
+SYSTEM_PROMPT = """あなたはZennに投稿する技術記事を書く専門ライターです。
+記事は「Claude（AI）を使って○○してみた」系の実践的な内容です。
+Zennのmarkdown記法に従い、読みやすく構成してください。
+Mermaid記法の図解を積極的に使用してください。"""
 ```
+
+試行錯誤の結果、以下の要素をプロンプトに含めると品質が安定しました。
+
+- **役割の明確化**（「専門ライター」など）
+- **出力フォーマットの指定**（Markdown、Mermaid）
+- **文字数の目安**
+- **筆者のインタビュー結果**（実体験を反映させるため）
+
+### 3. インタビュー結果の注入
+
+自動生成記事が「誰が書いても同じ」にならないよう、事前に筆者へインタビューを行い、その回答をプロンプトに含めます。
+
+```python
+def build_user_prompt(theme: str, interview: dict) -> str:
+    interview_section = "\n".join(
+        [f"{i+1}. {q}\n回答: {a}" for i, (q, a) in enumerate(interview.items())]
+    )
+    
+    return f"""以下のテーマで技術記事の本文をMarkdown形式で書いてください。
+テーマ: {theme}
+
+# 筆者インタビュー（必ず記事に反映してください）
+{interview_section}
+"""
+```
+
+このインタビュー方式を採用したことで、**書き手の実体験や本音がちゃんと記事に反映される**ようになりました。
+
+---
 
 ## 詰まったポイントと解決策
 
-### ① JSONの抽出に失敗する
+### 🔥 最大の罠：AIが架空のプロジェクトを語り始める
 
-Claudeのレスポンスに「以下がJSON形式の出力です：」のような前置きテキストが含まれ、`json.loads()`が失敗することがありました。
+当初は「自分のプロジェクトのソースコードを読ませて、それについて記事を書かせよう」というアプローチでした。しかし、ここで大きな問題が発生。
 
-**解決策**: 正規表現でJSON部分だけを抽出する処理を追加しました。
-
-```python
-import re
-
-def extract_json(text: str) -> dict:
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if match:
-        return json.loads(match.group())
-    raise ValueError("JSON not found in response")
-```
-
-### ② セクション間の内容が重複する
-
-各セクションを独立して生成するため、同じ説明が繰り返されることがありました。
-
-**解決策**: セクション生成時に**前のセクションの見出し一覧を渡す**ようにしました。「以下の内容は他セクションで扱い済みなので触れないでください」と明示することで、重複が大幅に減りました。
-
-### ③ API呼び出し回数とコスト
-
-セクションが6つあれば、構成案1回 + 本文6回 = **計7回のAPI呼び出し**になります。Claude 3.5 Sonnetの場合、1記事あたり約$0.02〜0.05程度でした。個人利用なら十分許容範囲です。
-
-## 生成フローのまとめ
+**AIが実際のソースコードの内容と異なる、架空のプロジェクトについて堂々と語り始めたのです。**
 
 ```mermaid
-sequenceDiagram
-    participant U as ユーザー
-    participant CLI as CLIツール
-    participant API as Claude API
+flowchart LR
+    A[ソースコードを入力] --> B[Claude API]
+    B --> C["架空の機能について解説 😱"]
+    B --> D["存在しないファイル名を引用 😱"]
+    B --> E["実装していないロジックを説明 😱"]
 
-    U->>CLI: キーワード・ターゲットを入力
-    CLI->>API: 構成案生成リクエスト
-    API-->>CLI: 構成案 (JSON)
-    loop 各セクション
-        CLI->>API: セクション本文生成リクエスト
-        API-->>CLI: Markdown本文
-    end
-    CLI->>CLI: 結合・整形
-    CLI-->>U: output.md を出力
+    style C fill:#fcc,stroke:#c33
+    style D fill:#fcc,stroke:#c33
+    style E fill:#fcc,stroke:#c33
 ```
 
-## まとめと感想
+一見もっともらしい文章なので、知らない人が読めば気づかないレベル。これがいわゆる**ハルシネーション（幻覚）**です。
 
-Claude APIを使った記事自動生成ツールを作ってみて、いくつかの学びがありました。
+### 解決策：インタビュー形式に切り替え
 
-- **1回で全文生成するより、構成→本文の2段階にした方が品質が上がる**
-- **JSONでの構造化出力は便利だが、前置きテキスト混入への対策が必要**
-- **セクション間の文脈共有を工夫しないと、内容が重複しやすい**
+ソースコードを丸ごと渡して「よしなに書いて」ではなく、**人間が要点を言語化してからAIに渡す**方式に変更しました。
 
-生成された記事はそのまま公開するレベルではありませんが、**下書きとしては十分な品質**です。ゼロから書き始めるよりも体感で**執筆時間が半分以下**になりました。
+| 変更前 | 変更後 |
+|--------|--------|
+| ソースコード全体を入力 | インタビュー回答を入力 |
+| AIが勝手に解釈 | 人間が要点を整理 |
+| ハルシネーションのリスク大 | 事実に基づいた内容になる |
 
-今後は、生成後にもう一度Claudeに「レビュー・推敲」させるステップを追加して、さらに品質を上げていきたいと考えています。
+この切り替えにより、「事実と異なる内容が混入する」問題はほぼ解消されました。
+
+---
+
+## AIに任せていい部分と、人間がやるべき部分
+
+実際に使ってみて感じた境界線をまとめます。
+
+```mermaid
+graph LR
+    subgraph "✅ AIに任せてOK"
+        A1[記事の構成・骨格づくり]
+        A2[Markdown整形]
+        A3[Mermaid図の生成]
+        A4[文章のリライト・推敲]
+    end
+
+    subgraph "⚠️ 人間がやるべき"
+        B1[技術的事実の確認]
+        B2[コードの動作検証]
+        B3[体験談・感想の言語化]
+        B4[最終レビュー]
+    end
+```
+
+**枠組みの作成はかなり任せて大丈夫**だと感じました。構成案やMarkdownの整形はAIが得意な領域です。一方で、想定していない内容がどこかしらに紛れ込むので、**人間の目によるチェックは絶対に必要**です。
+
+---
+
+## まとめ
+
+| 観点 | 評価 |
+|------|------|
+| 下書きの品質 | ⭐⭐⭐⭐ かなり実用的 |
+| そのまま公開できるか | ⭐⭐⭐ 手直しは必要 |
+| 時間短縮効果 | ⭐⭐⭐⭐ ゼロから書くより圧倒的に速い |
+| ハルシネーション対策 | ⭐⭐⭐ インタビュー形式で大幅改善 |
+
+「記事を書いたことがない」「めんどくさい」というハードルを、Claude APIが確実に下げてくれました。特に**下書きとしての完成度は十分**で、ゼロから書き始める億劫さが消えるのは大きいです。
+
+ただし、**AIが生成した内容を鵜呑みにしない**こと。これだけは忘れないでください。架空のプロジェクトを堂々と語られた経験は、なかなか衝撃的でした。
+
+「AIが書いた記事」ではなく「AIと一緒に書いた記事」—— このスタンスが、現時点でのベストだと思います。
 
 :::message
-本記事で紹介したコードはあくまで簡易的な実装です。本番運用する場合は、レートリミット対策やエラーハンドリングの追加を推奨します。
+ちなみに、この記事自体もClaude APIの仕組みを使って生成しています。メタ的ですね。
 :::
