@@ -68,6 +68,35 @@ SLUG_SYSTEM_PROMPT = """\
 スラッグ文字列のみを出力してください。他のテキストは含めないでください。
 """
 
+REVIEW_SYSTEM_PROMPT = """\
+あなたはZenn記事の編集者です。
+技術記事の下書きを読んで、公開前に直したほうがいい点を洗い出し、必要なら修正文も提案してください。
+
+# 目的
+- 記事としての読みやすさを上げる
+- ZennのfrontmatterとMarkdownの体裁を整える
+- 内容の重複、曖昧さ、事実関係の不自然さを減らす
+- Mermaid図やコード例があれば、配置や説明の不足も指摘する
+
+# 重点チェック項目
+1. タイトルが長すぎないか、内容に合っているか
+2. frontmatterに不足や不自然さがないか（title/emoji/type/topics/published）
+3. 見出し構成が自然か
+4. 同じ内容の繰り返しがないか
+5. 技術的に不自然な表現がないか
+6. コード例に説明不足がないか
+7. Zenn記事として読みやすい文章になっているか
+
+# 出力形式
+- 最初に「直したほうがいい点」を箇条書きで整理
+- 次に「修正案」を具体的に提示
+- 断定できないことは断定しない
+- 不要なダメ出しで終わらず、必ず直し方も書く
+
+# 制約
+- published は false のままにすること
+"""
+
 
 # ============================================================
 # ユーティリティ
@@ -249,6 +278,26 @@ def write_article(file_path: Path, frontmatter_str: str, body: str) -> None:
         sys.exit(1)
 
 
+def review_article(client: anthropic.Anthropic, frontmatter_str: str, body: str) -> str:
+    """生成した記事をClaudeにレビューさせてフィードバックを返す"""
+    print("[INFO] 記事をレビューしています...")
+    full_article = frontmatter_str + "\n" + body
+    response = client.messages.create(
+        model="claude-opus-4-6",
+        max_tokens=2048,
+        system=REVIEW_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": f"以下の記事をレビューしてください。\n\n---\n{full_article}\n---"}],
+    )
+    return response.content[0].text.strip()
+
+
+def save_review(slug: str, review_text: str) -> Path:
+    """レビュー結果をファイルに保存"""
+    review_path = Path('articles') / f"review_{slug}.md"
+    review_path.write_text(f"# レビュー: {slug}\n\n{review_text}", encoding='utf-8')
+    return review_path
+
+
 def git_commit(slug: str, file_path: Path) -> None:
     """git add + commit"""
     subprocess.run(['git', 'add', str(file_path)], check=True)
@@ -310,12 +359,33 @@ def main():
     write_article(file_path, frontmatter_str, body)
     print(f"[OK]   記事を書き込みました: {file_path}")
 
-    # 10. git commit
+    # 10. 自動レビュー
     try:
-        git_commit(slug, file_path)
+        review_text = review_article(client, frontmatter_str, body)
+        review_path = save_review(slug, review_text)
+        print("")
+        print("=" * 50)
+        print("  レビュー結果")
+        print("=" * 50)
+        print(review_text)
+        print("")
+        print(f"[OK]   レビューを保存しました: {review_path}")
+    except anthropic.APIError as e:
+        print(f"[WARN] レビュー中にAPI呼び出しが失敗しました: {e}")
+        review_path = None
+
+    # 11. git commit（記事 + レビューファイルをまとめてcommit）
+    try:
+        files_to_commit = [str(file_path)]
+        if review_path:
+            files_to_commit.append(str(review_path))
+        subprocess.run(['git', 'add'] + files_to_commit, check=True)
+        commit_msg = f"feat: draft zenn article {slug}"
+        subprocess.run(['git', 'commit', '-m', commit_msg], check=True)
+        print(f"[OK]   コミットしました: {commit_msg}")
     except subprocess.CalledProcessError as e:
         print(f"[WARN] git commitに失敗しました: {e}")
-        print("  手動でコミットしてください: git add articles/{slug}.md && git commit")
+        print(f"  手動でコミットしてください: git add articles/{slug}.md && git commit")
 
     # 完了メッセージ
     print("")
