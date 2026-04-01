@@ -117,14 +117,19 @@ frontmatterは含めず、本文（h1以降）のみを出力してください�
 生成された記事を **もう一度 Claude API に投げてレビューさせる** 仕組みも入れています。技術的な矛盾や読みにくい箇所がないかを確認するステップです。
 
 ```python
+REVIEW_SYSTEM_PROMPT = """あなたはZenn記事の編集者です。
+技術記事の下書きを読んで、問題点を修正した完成版を出力してください。
+チェック項目: タイトルの長さ・topics の言語・h1の重複・コード例の整合性など
+published は false のままにすること。"""
+
 review_message = client.messages.create(
     model="claude-opus-4-6",  # 利用可能なモデル名に適宜変更してください
-    max_tokens=2048,
+    max_tokens=4096,
+    system=REVIEW_SYSTEM_PROMPT,
     messages=[
         {
             "role": "user",
-            "content": f"以下のZenn技術記事をレビューしてください。"
-                       f"改善点があれば指摘してください。\n\n{generated_article}"
+            "content": f"以下のZenn技術記事をレビューして修正版を出力してください。\n\n{generated_article}"
         }
     ]
 )
@@ -141,10 +146,10 @@ review_message = client.messages.create(
 ```mermaid
 flowchart LR
     A[ソースコードを丸ごと入力] --> B[Claude API]
-    B --> C[架空のプロジェクトの記事が出力される 😱]
-    
-    D[ARTICLE_CONTEXT.md で<br/>概要を明示的に記述] --> E[Claude API]
-    E --> F[正確な記事が出力される ✅]
+    B --> C[架空の記事が出力される]
+
+    D[ARTICLE_CONTEXT.md で概要を明示] --> E[Claude API]
+    E --> F[正確な記事が出力される]
 ```
 
 **解決策**: ソースコードをそのまま渡すのではなく、`ARTICLE_CONTEXT.md` に **人間が整理したプロジェクト概要** を書き、それを入力にする方式に変更しました。Claude Codeに相談しながら再設計したところ、一発で解決しました。
