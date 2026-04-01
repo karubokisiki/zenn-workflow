@@ -42,7 +42,7 @@ ARTICLE_USER_PROMPT_TEMPLATE = """\
 - まとめと感想
 
 文字数: 2000〜3000字程度
-"""
+{project_context}"""
 
 FRONTMATTER_SYSTEM_PROMPT = """\
 あなたはZennの記事frontmatterを生成するアシスタントです。
@@ -181,6 +181,18 @@ def generate_slug(client: anthropic.Anthropic, theme: str) -> str:
     return f"article-{date_str}-99"
 
 
+def load_project_context(project_path: Path) -> str:
+    """ARTICLE_CONTEXT.md を読み込んで返す。なければ空文字"""
+    context_file = project_path / "ARTICLE_CONTEXT.md"
+    if not context_file.exists():
+        print(f"[WARN] ARTICLE_CONTEXT.md が見つかりません: {context_file}")
+        print("  プロジェクトルートに ARTICLE_CONTEXT.md を作成すると、より正確な記事が生成されます。")
+        return ""
+    content = context_file.read_text(encoding='utf-8')
+    print(f"[INFO] ARTICLE_CONTEXT.md を読み込みました: {context_file}")
+    return content
+
+
 def conduct_interview(client: anthropic.Anthropic, theme: str) -> str:
     """テーマに合わせた質問を生成し、ユーザーの回答を収集して返す"""
     print("[INFO] インタビュー質問を生成しています...")
@@ -212,10 +224,13 @@ def conduct_interview(client: anthropic.Anthropic, theme: str) -> str:
     return "\n\n".join(answers)
 
 
-def generate_body(client: anthropic.Anthropic, theme: str, interview: str = "") -> str:
-    """本文を生成。インタビュー結果があれば記事に反映する"""
+def generate_body(client: anthropic.Anthropic, theme: str, interview: str = "", project_context: str = "") -> str:
+    """本文を生成。インタビュー結果・プロジェクト情報があれば記事に反映する"""
     print("[INFO] 記事本文を生成しています...")
-    prompt = ARTICLE_USER_PROMPT_TEMPLATE.format(theme=theme)
+    context_section = ""
+    if project_context:
+        context_section = f"\n\n# プロジェクト情報（必ず記事の内容に反映してください）\n{project_context}"
+    prompt = ARTICLE_USER_PROMPT_TEMPLATE.format(theme=theme, project_context=context_section)
     if interview:
         prompt += f"\n\n# 筆者インタビュー（必ず記事に反映してください）\n{interview}"
     response = client.messages.create(
@@ -403,6 +418,7 @@ def git_commit(slug: str, file_path: Path) -> None:
 def main():
     parser = argparse.ArgumentParser(description='Zenn記事をClaude APIで生成します')
     parser.add_argument('--theme', type=str, help='記事のテーマ')
+    parser.add_argument('--project', type=str, help='対象プロジェクトのパス（ARTICLE_CONTEXT.md を読み込む）')
     args = parser.parse_args()
 
     # 1. .env読み込み
@@ -414,6 +430,11 @@ def main():
 
     # 3. Claude APIクライアント初期化
     client = anthropic.Anthropic(api_key=api_key)
+
+    # 3.5. プロジェクト情報読み込み（--project 指定時）
+    project_context = ""
+    if args.project:
+        project_context = load_project_context(Path(args.project))
 
     # 4. slug生成
     slug = generate_slug(client, theme)
@@ -428,7 +449,7 @@ def main():
 
     # 6. 本文生成（API失敗時はここで終了）
     try:
-        body = generate_body(client, theme, interview)
+        body = generate_body(client, theme, interview, project_context)
     except anthropic.APIError as e:
         print(f"[ERROR] Claude API呼び出しに失敗しました: {e}")
         print("  対処法: APIキーと通信環境を確認してください。")

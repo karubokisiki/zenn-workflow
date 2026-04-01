@@ -35,6 +35,32 @@ from generate_article import (
 # プロンプト定義
 # ============================================================
 
+DEVLOG_GITLOG_SYSTEM = """\
+あなたはZennに投稿する技術記事を書くライターです。
+提供されるのは、エンジニアがClaude Codeを使ってプロジェクトを開発した際のgitコミット履歴とプロジェクト情報です。
+開発の流れ・意思決定・試行錯誤を読み取り、読者が追体験できる制作過程記事にしてください。
+frontmatterは含めず、本文（h1以降）のみを出力してください。
+"""
+
+DEVLOG_GITLOG_USER_TEMPLATE = """\
+以下のプロジェクト情報とgitコミット履歴を素材に、Claude Codeを使った開発の制作過程をZenn記事にしてください。
+
+--- プロジェクト情報 ---
+{project_context}
+
+--- gitコミット履歴 ---
+{git_log}
+
+構成の目安:
+- 何を作ろうとしたか（背景・動機）
+- Claude Codeとの対話で開発が進む過程（コミット履歴から読み取る）
+- 実装の工夫・詰まったポイント
+- 完成した機能の全体像
+- 感想・振り返り
+
+文字数: 2000〜3000字程度
+"""
+
 DEVLOG_CHAT_SYSTEM = """\
 あなたはZennに投稿する技術記事を書くライターです。
 提供されるのは、エンジニアがAIと対話しながらツールを設計した際のチャット履歴です。
@@ -81,6 +107,37 @@ DEVLOG_LOG_USER_TEMPLATE = """\
 
 文字数: 2000〜3000字程度
 """
+
+# ============================================================
+# プロジェクト情報・git log 取得
+# ============================================================
+
+def load_project_context(project_path: Path) -> str:
+    """ARTICLE_CONTEXT.md を読み込んで返す"""
+    context_file = project_path / "ARTICLE_CONTEXT.md"
+    if not context_file.exists():
+        print(f"[WARN] ARTICLE_CONTEXT.md が見つかりません: {context_file}")
+        return "（ARTICLE_CONTEXT.md なし）"
+    content = context_file.read_text(encoding='utf-8')
+    print(f"[INFO] ARTICLE_CONTEXT.md を読み込みました")
+    return content
+
+
+def load_git_log(project_path: Path, max_chars: int = 6000) -> str:
+    """git log --stat を取得して返す"""
+    result = subprocess.run(
+        ['git', '-C', str(project_path), 'log', '--stat', '--no-merges', '--format=### %h %s (%ad)%n%b', '--date=short'],
+        capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        print(f"[WARN] git log の取得に失敗しました: {result.stderr.strip()}")
+        return "（git log 取得失敗）"
+    log = result.stdout.strip()
+    if len(log) > max_chars:
+        log = log[:max_chars] + "\n...(以降省略)"
+    print(f"[INFO] git log を取得しました（{len(log)}文字）")
+    return log
+
 
 # ============================================================
 # 記事生成共通フロー
@@ -148,7 +205,11 @@ def process_and_commit_article(
 
 def main():
     parser = argparse.ArgumentParser(
-        description='チャット履歴・実行ログからZenn制作過程記事を生成します'
+        description='チャット履歴・実行ログ・git logからZenn制作過程記事を生成します'
+    )
+    parser.add_argument(
+        '--project', metavar='PROJECT_DIR',
+        help='対象プロジェクトのパス（ARTICLE_CONTEXT.md + git log を素材にする）'
     )
     parser.add_argument(
         '--chat', metavar='CHAT_LOG_FILE',
@@ -160,8 +221,8 @@ def main():
     )
     args = parser.parse_args()
 
-    if not args.chat and not args.log:
-        print("[ERROR] --chat または --log のどちらか一方は必須です。")
+    if not args.project and not args.chat and not args.log:
+        print("[ERROR] --project / --chat / --log のいずれかは必須です。")
         parser.print_help()
         sys.exit(1)
 
@@ -172,7 +233,34 @@ def main():
     results = []
 
     # ----------------------------------------------------------
-    # 記事① 企画・設計編（チャット履歴から）
+    # 記事① プロジェクト制作過程編（git log + ARTICLE_CONTEXT.md から）
+    # ----------------------------------------------------------
+    if args.project:
+        project_path = Path(args.project)
+        if not project_path.exists():
+            print(f"[WARN] プロジェクトディレクトリが見つかりません: {project_path} → スキップします")
+        else:
+            project_context = load_project_context(project_path)
+            git_log = load_git_log(project_path)
+            theme_project = f"Claude Codeで開発した制作過程（{project_path.name}）"
+            try:
+                body = generate_devlog_body(
+                    client,
+                    DEVLOG_GITLOG_SYSTEM,
+                    DEVLOG_GITLOG_USER_TEMPLATE.format(
+                        project_context=project_context,
+                        git_log=git_log,
+                    ),
+                    "制作過程編",
+                )
+                ok = process_and_commit_article(client, theme_project, body, "制作過程編")
+                results.append(("制作過程編", ok))
+            except anthropic.APIError as e:
+                print(f"[ERROR] 制作過程編: API呼び出しに失敗しました: {e}")
+                results.append(("制作過程編", False))
+
+    # ----------------------------------------------------------
+    # 記事② 企画・設計編（チャット履歴から）
     # ----------------------------------------------------------
     if args.chat:
         chat_path = Path(args.chat)
