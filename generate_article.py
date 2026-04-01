@@ -316,8 +316,10 @@ def review_article(client: anthropic.Anthropic, frontmatter_str: str, body: str)
 
 
 def save_review(slug: str, review_text: str) -> Path:
-    """レビュー結果をファイルに保存"""
-    review_path = Path('articles') / f"review_{slug}.md"
+    """レビュー結果をファイルに保存（articles/ 外に置くことでZennに記事として認識されないようにする）"""
+    reviews_dir = Path('reviews')
+    reviews_dir.mkdir(exist_ok=True)
+    review_path = reviews_dir / f"review_{slug}.md"
     review_path.write_text(f"# レビュー: {slug}\n\n{review_text}", encoding='utf-8')
     return review_path
 

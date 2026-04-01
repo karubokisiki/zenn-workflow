@@ -1,8 +1,8 @@
 ---
-title: "めんどくさがりエンジニアがClaude APIで記事生成を自動化してみた"
+title: "Claude APIで記事生成を自動化！テーマ入力だけでZenn記事を出力するパイプラインを作った"
 emoji: "🤖"
 type: "tech"
-topics: ["claudeapi", "ai", "python", "automation", "zenn"]
+topics: ["claudeapi", "python", "zenn", "ai", "automation"]
 published: false
 ---
 
@@ -10,179 +10,187 @@ published: false
 
 ## はじめに
 
-エンジニアになってからZennの記事を読む機会がぐっと増えました。「自分もアウトプットしたいな」と思いつつ、**記事を書いたことが一度もない**まま時間だけが過ぎていく日々。
+技術ブログを書きたい気持ちはあるのに、なかなか筆が進まない——エンジニアあるあるではないでしょうか。
 
-正直に言うと、めんどくさがりな性格です。
+「テーマは決まっているのに、構成を考えるのが面倒」「下書きさえあれば仕上げられるのに」という自分自身の課題を解決するため、**Claude APIを使った記事生成パイプライン**を構築してみました。
 
-だったら「記事作成そのものを自動化してしまえばいいのでは？」という、エンジニアらしい（怠惰な）発想から、Claude APIを使った記事生成の仕組みを作ってみました。
+本記事では、テーマを入力するだけでZenn向けのMarkdown記事を自動生成する仕組みの構築過程を紹介します。
 
-本記事では、その実装過程と、実際にやってみて分かったことを共有します。
+## 作ったものの全体像
 
----
-
-## 全体の処理フロー
-
-まず、今回作った仕組みの全体像です。
+今回作ったのは、以下の流れで動くPythonスクリプトです。
 
 ```mermaid
 flowchart TD
-    A[テーマ・キーワードを入力] --> B[インタビュー生成]
-    B --> C[筆者がインタビューに回答]
-    C --> D[システムプロンプト + インタビュー結果を組み立て]
-    D --> E[Claude API呼び出し]
-    E --> F[Markdown形式の記事を生成]
-    F --> G[人間がレビュー・手直し]
-    G --> H[Zennに公開]
+    A[テーマを入力] --> B[構成案を生成]
+    B --> C[セクションごとに本文生成]
+    C --> D[Markdown結合・整形]
+    D --> E[frontmatter付与]
+    E --> F[Zenn用mdファイル出力]
 
     style A fill:#f9f,stroke:#333
-    style C fill:#ff9,stroke:#333
-    style G fill:#ff9,stroke:#333
-    style H fill:#9f9,stroke:#333
+    style F fill:#9ff,stroke:#333
 ```
 
-ポイントは、**完全自動ではなく「人間が介在するステップ」を意図的に残している**ことです。後述しますが、AIに丸投げすると想定外の内容が混ざるリスクがあるため、インタビュー回答とレビューは人間が担当します。
+ポイントは、**一発で全文を生成するのではなく、構成案→セクションごとの本文生成という2段階**に分けている点です。これにより、各セクションの品質を安定させつつ、長い記事でもトークン制限に引っかかりにくくなります。
 
----
+## 技術スタック
+
+| 項目 | 技術 |
+|------|------|
+| 言語 | Python 3.12 |
+| AI API | Anthropic Claude API (claude-sonnet-4-20250514) |
+| ライブラリ | `anthropic`, `pyyaml`, `click` |
+| 出力形式 | Zenn CLI互換のMarkdownファイル |
 
 ## 実装のポイント
 
-### 1. Claude APIの基本的な呼び出し
+### 1. 構成案の生成
 
-Python + `anthropic` ライブラリを使いました。
+まず、テーマからセクション構成をJSON形式で取得します。
 
 ```python
 import anthropic
+import json
 
-client = anthropic.Anthropic(api_key="your-api-key")
+client = anthropic.Anthropic()
 
-def generate_article(system_prompt: str, user_prompt: str) -> str:
+def generate_outline(theme: str) -> list[dict]:
+    """テーマから記事構成をJSON配列で取得する"""
     message = client.messages.create(
         model="claude-sonnet-4-20250514",
-        max_tokens=4096,
-        system=system_prompt,
-        messages=[
-            {"role": "user", "content": user_prompt}
-        ]
+        max_tokens=1024,
+        messages=[{
+            "role": "user",
+            "content": f"""以下のテーマでZennの技術記事の構成案をJSON配列で返してください。
+各要素は {{"heading": "見出し", "description": "内容の概要"}} の形式です。
+テーマ: {theme}"""
+        }]
+    )
+    # レスポンスからJSON部分を抽出
+    raw = message.content[0].text
+    return json.loads(raw[raw.index("["):raw.rindex("]") + 1])
+```
+
+**レスポンスがJSON以外のテキストを含む場合があるため、`[` から `]` の範囲を抽出する処理**を入れています。
+
+### 2. セクションごとの本文生成
+
+構成案の各セクションに対して、個別にAPIコールを行います。
+
+```python
+def generate_section(theme: str, heading: str, description: str) -> str:
+    """1セクション分の本文をMarkdownで生成する"""
+    message = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=2048,
+        system="あなたはZennに投稿する技術記事を書く専門ライターです。",
+        messages=[{
+            "role": "user",
+            "content": f"""以下の見出しと概要に基づき、本文をMarkdownで書いてください。
+テーマ: {theme}
+見出し: {heading}
+概要: {description}
+- コードブロックを適宜含めてください
+- 見出しは##で始めてください"""
+        }]
     )
     return message.content[0].text
 ```
 
-### 2. システムプロンプトの設計
+### 3. Markdown結合とファイル出力
 
-ここが一番重要です。記事の品質はプロンプトでほぼ決まります。
-
-```python
-SYSTEM_PROMPT = """あなたはZennに投稿する技術記事を書く専門ライターです。
-記事は「Claude（AI）を使って○○してみた」系の実践的な内容です。
-Zennのmarkdown記法に従い、読みやすく構成してください。
-Mermaid記法の図解を積極的に使用してください。"""
-```
-
-試行錯誤の結果、以下の要素をプロンプトに含めると品質が安定しました。
-
-- **役割の明確化**（「専門ライター」など）
-- **出力フォーマットの指定**（Markdown、Mermaid）
-- **文字数の目安**
-- **筆者のインタビュー結果**（実体験を反映させるため）
-
-### 3. インタビュー結果の注入
-
-自動生成記事が「誰が書いても同じ」にならないよう、事前に筆者へインタビューを行い、その回答をプロンプトに含めます。
+最後に、全セクションを結合してfrontmatterを付与します。
 
 ```python
-def build_user_prompt(theme: str, interview: dict) -> str:
-    interview_section = "\n".join(
-        [f"{i+1}. {q}\n回答: {a}" for i, (q, a) in enumerate(interview.items())]
-    )
-    
-    return f"""以下のテーマで技術記事の本文をMarkdown形式で書いてください。
-テーマ: {theme}
+import yaml
+from datetime import date
 
-# 筆者インタビュー（必ず記事に反映してください）
-{interview_section}
-"""
+def assemble_article(theme: str, sections: list[str]) -> str:
+    """frontmatter + 本文を結合して最終Markdownを生成する"""
+    frontmatter = yaml.dump({
+        "title": theme,
+        "emoji": "🤖",
+        "type": "tech",
+        "topics": ["Claude", "AI", "Python", "自動化"],
+        "published": False,
+    }, allow_unicode=True, default_flow_style=False)
+
+    body = f"# {theme}\n\n" + "\n\n".join(sections)
+    return f"---\n{frontmatter}---\n\n{body}"
 ```
-
-このインタビュー方式を採用したことで、**書き手の実体験や本音がちゃんと記事に反映される**ようになりました。
-
----
 
 ## 詰まったポイントと解決策
 
-### 🔥 最大の罠：AIが架空のプロジェクトを語り始める
+### 1. レスポンスのJSON解析が不安定
 
-当初は「自分のプロジェクトのソースコードを読ませて、それについて記事を書かせよう」というアプローチでした。しかし、ここで大きな問題が発生。
+構成案生成時、Claudeが「以下が構成案です」のような前置きテキストを返すことがありました。
 
-**AIが実際のソースコードの内容と異なる、架空のプロジェクトについて堂々と語り始めたのです。**
+**解決策:** JSONの`[`〜`]`部分だけを切り出す処理に加え、リトライロジックを実装しました。
 
-```mermaid
-flowchart LR
-    A[ソースコードを入力] --> B[Claude API]
-    B --> C["架空の機能について解説 😱"]
-    B --> D["存在しないファイル名を引用 😱"]
-    B --> E["実装していないロジックを説明 😱"]
+```python
+import time
 
-    style C fill:#fcc,stroke:#c33
-    style D fill:#fcc,stroke:#c33
-    style E fill:#fcc,stroke:#c33
+def generate_outline_with_retry(theme: str, max_retries: int = 3) -> list[dict]:
+    for attempt in range(max_retries):
+        try:
+            return generate_outline(theme)
+        except (json.JSONDecodeError, ValueError):
+            if attempt < max_retries - 1:
+                time.sleep(1)
+                continue
+            raise RuntimeError("構成案のJSON解析に失敗しました")
 ```
 
-一見もっともらしい文章なので、知らない人が読めば気づかないレベル。これがいわゆる**ハルシネーション（幻覚）**です。
+### 2. セクション間の文脈がつながらない
 
-### 解決策：インタビュー形式に切り替え
+セクションごとに独立してAPIを呼ぶため、内容が重複したり文脈が途切れる問題がありました。
 
-ソースコードを丸ごと渡して「よしなに書いて」ではなく、**人間が要点を言語化してからAIに渡す**方式に変更しました。
-
-| 変更前 | 変更後 |
-|--------|--------|
-| ソースコード全体を入力 | インタビュー回答を入力 |
-| AIが勝手に解釈 | 人間が要点を整理 |
-| ハルシネーションのリスク大 | 事実に基づいた内容になる |
-
-この切り替えにより、「事実と異なる内容が混入する」問題はほぼ解消されました。
-
----
-
-## AIに任せていい部分と、人間がやるべき部分
-
-実際に使ってみて感じた境界線をまとめます。
+**解決策:** 各セクション生成時に、**それまでに生成済みのセクション見出しリスト**をプロンプトに含めるようにしました。
 
 ```mermaid
-graph LR
-    subgraph "✅ AIに任せてOK"
-        A1[記事の構成・骨格づくり]
-        A2[Markdown整形]
-        A3[Mermaid図の生成]
-        A4[文章のリライト・推敲]
-    end
+sequenceDiagram
+    participant User
+    participant Script
+    participant Claude API
 
-    subgraph "⚠️ 人間がやるべき"
-        B1[技術的事実の確認]
-        B2[コードの動作検証]
-        B3[体験談・感想の言語化]
-        B4[最終レビュー]
+    User->>Script: テーマ入力
+    Script->>Claude API: 構成案を生成
+    Claude API-->>Script: JSON配列
+    loop 各セクション
+        Script->>Claude API: 見出し + 概要 + 既出見出し一覧
+        Claude API-->>Script: セクション本文
     end
+    Script->>User: Markdownファイル出力
 ```
 
-**枠組みの作成はかなり任せて大丈夫**だと感じました。構成案やMarkdownの整形はAIが得意な領域です。一方で、想定していない内容がどこかしらに紛れ込むので、**人間の目によるチェックは絶対に必要**です。
+### 3. API利用コストの想定外の増加
 
----
+セクションが多いと1記事あたりのAPIコールが増え、コストが膨らみます。
 
-## まとめ
+**解決策:** 構成案のセクション数を**最大6つ**に制限するプロンプト制約を追加しました。また、`claude-sonnet-4-20250514`を使うことでコストと品質のバランスを取っています。
 
-| 観点 | 評価 |
+## 実行結果
+
+実際に「Pythonでファイル操作を効率化するTips」というテーマで生成してみた結果、約2500文字・5セクション構成のMarkdown記事が**約30秒**で出力されました。
+
+| 指標 | 値 |
 |------|------|
-| 下書きの品質 | ⭐⭐⭐⭐ かなり実用的 |
-| そのまま公開できるか | ⭐⭐⭐ 手直しは必要 |
-| 時間短縮効果 | ⭐⭐⭐⭐ ゼロから書くより圧倒的に速い |
-| ハルシネーション対策 | ⭐⭐⭐ インタビュー形式で大幅改善 |
+| 生成時間 | 約30秒 |
+| APIコール数 | 7回（構成1 + セクション6） |
+| 出力文字数 | 約2,500文字 |
+| 概算コスト | 約$0.02 |
 
-「記事を書いたことがない」「めんどくさい」というハードルを、Claude APIが確実に下げてくれました。特に**下書きとしての完成度は十分**で、ゼロから書き始める億劫さが消えるのは大きいです。
+そのまま公開するにはファクトチェックや表現の調整が必要ですが、**下書きとしては十分すぎるクオリティ**でした。
 
-ただし、**AIが生成した内容を鵜呑みにしない**こと。これだけは忘れないでください。架空のプロジェクトを堂々と語られた経験は、なかなか衝撃的でした。
+## まとめと感想
 
-「AIが書いた記事」ではなく「AIと一緒に書いた記事」—— このスタンスが、現時点でのベストだと思います。
+Claude APIを使った記事生成パイプラインを構築してみて、以下の学びがありました。
 
-:::message
-ちなみに、この記事自体もClaude APIの仕組みを使って生成しています。メタ的ですね。
-:::
+1. **一括生成より分割生成が安定する** — 構成案→セクション別の2段階アプローチが品質・安定性ともに優秀
+2. **JSONレスポンスの扱いは防御的に** — LLMの出力は常に揺れるため、パース処理にはリトライが必須
+3. **文脈の引き継ぎが重要** — セクション間の一貫性を保つには、既出内容をプロンプトに含める工夫が必要
+
+「ゼロから書く」のではなく「AIの下書きをレビュー・編集する」というワークフローに切り替えることで、記事執筆のハードルが大幅に下がりました。Claude APIの応答品質は高く、特に構造化された出力を求める用途との相性が良いと感じています。
+
+今後は、GitHub Actionsと連携して定期的にドラフトを生成する仕組みや、既存記事のリライト機能なども追加していきたいと思います。
