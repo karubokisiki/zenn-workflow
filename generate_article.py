@@ -28,6 +28,11 @@ ARTICLE_SYSTEM_PROMPT = """\
 Zennのmarkdown記法に従い、読みやすく構成してください。
 Mermaid記法の図解を積極的に使用してください。ただし1ブロックは2000文字以内に収めてください。
 frontmatterは含めず、本文（h1以降）のみを出力してください。
+
+# コード例のルール
+- 「実際のソースコード」セクションが提供されている場合、コード例はそのコードをそのまま引用すること
+- 架空の関数名・変数名・ライブラリは使わないこと
+- コードを省略する場合は「# ... 省略 ...」とコメントで明示すること
 """
 
 ARTICLE_USER_PROMPT_TEMPLATE = """\
@@ -168,15 +173,54 @@ def generate_slug(client: anthropic.Anthropic, theme: str) -> str:
 
 
 def load_project_context(project_path: Path) -> str:
-    """ARTICLE_CONTEXT.md を読み込んで返す。なければ空文字"""
+    """ARTICLE_CONTEXT.md と着目ソースファイルを読み込んで返す"""
     context_file = project_path / "ARTICLE_CONTEXT.md"
     if not context_file.exists():
         print(f"[WARN] ARTICLE_CONTEXT.md が見つかりません: {context_file}")
         print("  プロジェクトルートに ARTICLE_CONTEXT.md を作成すると、より正確な記事が生成されます。")
         return ""
+
     content = context_file.read_text(encoding='utf-8')
     print(f"[INFO] ARTICLE_CONTEXT.md を読み込みました: {context_file}")
+
+    # 「着目すべきソースファイル」セクションのファイルを読み込んで追記
+    source_files = _parse_source_files(content)
+    if source_files:
+        source_sections = []
+        for rel_path in source_files:
+            abs_path = project_path / rel_path
+            if not abs_path.exists():
+                print(f"[WARN] ソースファイルが見つかりません: {abs_path} → スキップ")
+                continue
+            file_content = abs_path.read_text(encoding='utf-8', errors='ignore')
+            ext = abs_path.suffix.lstrip('.')
+            source_sections.append(f"### {rel_path}\n```{ext}\n{file_content}\n```")
+            print(f"[INFO] ソースファイルを読み込みました: {rel_path}")
+        if source_sections:
+            content += "\n\n## 実際のソースコード（コード例はこちらをそのまま使うこと）\n\n"
+            content += "\n\n".join(source_sections)
+
     return content
+
+
+def _parse_source_files(context_text: str) -> list[str]:
+    """ARTICLE_CONTEXT.md の「着目すべきソースファイル」セクションからパスを抽出"""
+    files = []
+    in_section = False
+    for line in context_text.splitlines():
+        if line.strip() == "## 着目すべきソースファイル":
+            in_section = True
+            continue
+        if in_section:
+            if line.startswith("## "):
+                break  # 次のセクションに入ったら終了
+            # "- path/to/file.py" または "- path/to/file.py  # コメント" 形式
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                path = stripped[2:].split("#")[0].strip()
+                if path:
+                    files.append(path)
+    return files
 
 
 def generate_body(client: anthropic.Anthropic, theme: str, project_context: str = "") -> str:
