@@ -314,13 +314,13 @@ def auto_fix_body(body: str, fm: dict) -> tuple[str, list[str]]:
             body = '\n'.join(lines[1:]).lstrip('\n')
             fixes.append(f"冒頭のh1見出し「{h1_text}」を削除（frontmatterのtitleと重複）")
 
-    # Mermaidブロック内の \n をスペースに置換（リテラルの \n が残る問題）
-    def fix_mermaid_newlines(match: re.Match) -> str:
-        content = match.group(1).replace('\\n', ' ')
+    # Mermaidブロック内の \n をスペースに置換、& を and に置換
+    def fix_mermaid_content(match: re.Match) -> str:
+        content = match.group(1).replace('\\n', ' ').replace(' & ', ' and ')
         return f"```mermaid\n{content}```"
-    fixed_body = MERMAID_BLOCK_PATTERN.sub(fix_mermaid_newlines, body)
+    fixed_body = MERMAID_BLOCK_PATTERN.sub(fix_mermaid_content, body)
     if fixed_body != body:
-        fixes.append("Mermaidノードラベル内の \\n をスペースに置換")
+        fixes.append("Mermaidノードラベル内の \\n をスペースに、& を and に置換")
         body = fixed_body
 
     return body, fixes

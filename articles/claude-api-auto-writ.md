@@ -1,191 +1,181 @@
 ---
-title: "めんどくさがりエンジニアがClaude APIでZenn記事生成を自動化した話"
+title: "Claude APIでZenn記事生成を半自動化してみた"
 emoji: "🤖"
 type: "tech"
-topics: ["claudeapi", "python", "zenn", "automation", "llm"]
+topics: ["claudeapi", "zenn", "automation", "python", "ai"]
 published: false
 ---
 
 ## はじめに
 
-エンジニアになってからZennの記事を読む機会がぐっと増えました。「自分もアウトプットしなきゃな…」と思いつつも、なかなか筆が進まない。そんな**めんどくさがり**な自分が思いついたのが、「記事作成そのものを自動化してしまおう」というアイデアでした。
+エンジニアになってからZennの記事を読む機会がグッと増えました。「自分もアウトプットしたいな」と思いつつ、記事を書くのはなかなか腰が重い……。
 
-本記事では、Claude API（claude-opus-4-6）を使って**Zenn記事を半自動で生成・投稿する仕組み**を作った過程を紹介します。初めてのプロジェクトとしてClaude Codeと壁打ちしながら作り上げた記録です。
+そこで思いついたのが **「記事作成そのものを自動化してしまおう」** というアイデアです。
 
-## 全体構成
+**めんどくさがりな性格を逆手に取って、Zenn記事を半自動で生成・投稿する仕組み** を Claude API を使って作ってみました。初めてのプロジェクトでしたが、Claude Codeと壁打ちしながら形にできたので、その過程を共有します。
 
-まず、このツールの全体像をお見せします。
+:::message
+本記事のコード例ではモデルに `claude-opus-4-6` を指定していますが、利用可能なモデル名は時期によって変わります。実際に使う際は [Anthropic の公式ドキュメント](https://docs.anthropic.com/) で最新のモデル名を確認してください。
+:::
+
+## 作ったものの全体像
+
+ざっくり言うと、以下のことができる仕組みです。
+
+- **プロジェクトの概要ファイル（Markdown）を入力として渡す**
+- **Claude APIが Zenn記事のMarkdownを自動生成する**
+- **AI自身によるレビュー工程がある**
+- **最終的に人間がチェックして投稿する**
+
+完全自動ではなく「半自動」にしているのがポイントで、最終チェックは人間が行うフローにしています。
+
+## 処理フロー
+
+全体の処理フローを図にすると以下のようになります。
 
 ```mermaid
 flowchart TD
-    A[ARTICLE_CONTEXT.md] --> B[generate_article.py]
-    B -->|プロンプト組み立て| C[Claude API]
-    C -->|Markdown記事を返却| D[生成された記事ファイル]
-    D --> E[AIセルフレビュー]
-    E --> F[人間による最終チェック]
-    F -->|OKなら| G[zenn-cli + Git push]
-    G --> H[Zennに公開]
-
-    style A fill:#f9f,stroke:#333
-    style C fill:#bbf,stroke:#333
-    style F fill:#ffa,stroke:#333
+    A[ARTICLE_CONTEXT.md を作成・更新] --> B[Python スクリプト実行]
+    B --> C[.env から API キー読み込み]
+    C --> D[ARTICLE_CONTEXT.md を読み込み]
+    D --> E[Claude API にプロンプト送信]
+    E --> F[Markdown 記事を生成]
+    F --> G[AI セルフレビュー]
+    G --> H{レビュー結果OK?}
+    H -->|修正あり| E
+    H -->|OK| I[articles/ に記事ファイル出力]
+    I --> J[npx zenn preview で確認]
+    J --> K{人間チェック}
+    K -->|修正| A
+    K -->|OK| L[Git commit and push]
+    L --> M[GitHub 連携で Zenn に公開]
 ```
 
-ポイントは以下の3つです。
+## 技術スタック
 
-1. **プロジェクト概要ファイル（ARTICLE_CONTEXT.md）**を入力ソースとして使う
-2. Claude APIで記事を生成した後、**AI自身にレビュー**させる
-3. 最終的には**人間がチェック**してからpushする「半自動」の設計
-
-## 処理フローの詳細
-
-```mermaid
-sequenceDiagram
-    participant User as ユーザー
-    participant Script as Pythonスクリプト
-    participant Claude as Claude API
-    participant Zenn as zenn-cli
-
-    User->>Script: 実行（テーマ指定）
-    Script->>Script: ARTICLE_CONTEXT.md 読み込み
-    Script->>Script: プロンプト組み立て
-    Script->>Claude: 記事生成リクエスト
-    Claude-->>Script: Markdown記事
-    Script->>Claude: セルフレビューリクエスト
-    Claude-->>Script: レビュー結果・修正版
-    Script->>User: 記事プレビュー表示
-    User->>User: 内容チェック・手動修正
-    User->>Zenn: npx zenn new:article
-    User->>Zenn: Git push → Zenn公開
-```
+| 技術 | 用途 |
+|------|------|
+| Python 3 + venv | メインのスクリプト実行環境 |
+| Anthropic Python SDK | Claude API 呼び出し |
+| python-dotenv | `.env` からAPIキーを読み込み |
+| npx zenn-cli | 記事ファイル作成・プレビュー |
+| Git + GitHub (gh CLI) | 記事の管理・公開 |
+| Windows 11 + WSL (Ubuntu 24.04) | 開発環境 |
 
 ## 実装のポイント
 
-### 環境構築
+### 1. プロジェクト情報の読み込みと記事生成
 
-WSL（Ubuntu 24.04）上にPython仮想環境を構築しています。
-
-```bash
-# 仮想環境作成・有効化
-python3 -m venv ~/zenn-venv
-source ~/zenn-venv/bin/activate
-
-# 必要パッケージのインストール
-pip install anthropic python-dotenv
-```
-
-### プロジェクト概要ファイルの読み込み
-
-記事の元ネタとなる `ARTICLE_CONTEXT.md` を読み込み、プロンプトに埋め込みます。
-
-```python
-from pathlib import Path
-
-def load_project_context(project_path: Path) -> str:
-    """ARTICLE_CONTEXT.md を読み込んで返す。なければ空文字"""
-    context_file = project_path / "ARTICLE_CONTEXT.md"
-    if not context_file.exists():
-        print(f"[WARN] ARTICLE_CONTEXT.md が見つかりません: {context_file}")
-        return ""
-    return context_file.read_text(encoding='utf-8')
-```
-
-### Claude APIによる記事生成
-
-Anthropic Python SDKを使ってAPIを呼び出します。システムプロンプトで「Zennライター」としてのペルソナを与え、`ARTICLE_CONTEXT.md` の内容をユーザープロンプトに埋め込むのがポイントです。
+核となるのは、`ARTICLE_CONTEXT.md` を読み込んで Claude API に渡す部分です。
 
 ```python
 import anthropic
+from dotenv import load_dotenv
+import os
 
-client = anthropic.Anthropic()  # ANTHROPIC_API_KEY は .env から読み込み
+load_dotenv()
 
-SYSTEM_PROMPT = """\
-あなたはZennに投稿する技術記事を書く専門ライターです。
-記事は「Claude（AI）を使って○○してみた」系の実践的な内容です。
-Zennのmarkdown記法に従い、読みやすく構成してください。
-Mermaid記法の図解を積極的に使用してください。ただし1ブロックは2000文字以内に収めてください。
-frontmatterは含めず、本文（h1以降）のみを出力してください。
-"""
+client = anthropic.Anthropic(
+    api_key=os.getenv("ANTHROPIC_API_KEY")
+)
 
-def generate_body(theme: str, project_context: str = "") -> str:
-    """本文を生成。プロジェクト情報があれば記事に反映する"""
-    context_section = ""
-    if project_context:
-        context_section = f"\n\n# プロジェクト情報（必ず記事の内容に反映してください）\n{project_context}"
+# プロジェクト情報を読み込む
+with open("ARTICLE_CONTEXT.md", "r", encoding="utf-8") as f:
+    context = f.read()
 
-    prompt = f"以下のテーマで記事を書いてください。\nテーマ: {theme}{context_section}"
-
-    response = client.messages.create(
-        model="claude-opus-4-6",
-        max_tokens=4096,
-        system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return response.content[0].text.strip()
+message = client.messages.create(
+    model="claude-opus-4-6",  # 利用可能なモデル名に適宜変更してください
+    max_tokens=4096,
+    system="あなたはZennに投稿する技術記事を書く専門ライターです。...",
+    messages=[
+        {
+            "role": "user",
+            "content": f"以下のテーマで、Zennに投稿する技術記事の本文を"
+                       f"Markdown形式で書いてください。\n\n"
+                       f"# プロジェクト情報\n{context}"
+        }
+    ]
+)
 ```
 
-### AIセルフレビュー
+### 2. システムプロンプトの設計
 
-生成された記事をもう一度Claudeに渡し、Zenn編集者の視点でレビューさせます。
+記事の品質を安定させるために、システムプロンプトで以下を指示しています。
 
 ```python
-REVIEW_SYSTEM_PROMPT = """\
-あなたはZenn記事の編集者です。
-技術記事の下書きを読んで、公開前に直したほうがいい点を洗い出し、修正案を提示してください。
-チェック項目: タイトルの適切さ・見出し構成・内容の重複・技術的な不自然さ・コード例の説明不足など
-"""
+SYSTEM_PROMPT = """あなたはZennに投稿する技術記事を書く専門ライターです。
+記事は「Claude（AI）を使って○○してみた」系の実践的な内容です。
+Zennのmarkdown記法に従い、読みやすく構成してください。
+Mermaid記法の図解を積極的に使用してください。
+frontmatterは含めず、本文（h1以降）のみを出力してください。"""
+```
 
-def review_article(frontmatter_str: str, body: str) -> str:
-    """生成した記事をClaudeにレビューさせてフィードバックを返す"""
-    full_article = frontmatter_str + "\n" + body
-    response = client.messages.create(
-        model="claude-opus-4-6",
-        max_tokens=2048,
-        system=REVIEW_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": f"以下の記事をレビューしてください。\n\n---\n{full_article}\n---"}],
-    )
-    return response.content[0].text.strip()
+構成の目安やトーンもプロンプトに含めることで、毎回それなりに整った記事が出力されます。
+
+### 3. AI セルフレビュー
+
+生成された記事を **もう一度 Claude API に投げてレビューさせる** 仕組みも入れています。技術的な矛盾や読みにくい箇所がないかを確認するステップです。
+
+```python
+review_message = client.messages.create(
+    model="claude-opus-4-6",  # 利用可能なモデル名に適宜変更してください
+    max_tokens=2048,
+    messages=[
+        {
+            "role": "user",
+            "content": f"以下のZenn技術記事をレビューしてください。"
+                       f"改善点があれば指摘してください。\n\n{generated_article}"
+        }
+    ]
+)
 ```
 
 ## 詰まったポイントと解決策
 
-### 🚨 架空のプロジェクトについて語り始める問題
+### 架空のプロジェクトについて語り始める問題
 
-これが一番大きなハマりポイントでした。
+**一番大きなハマりポイント**がこれでした。
 
-当初はプロジェクトのソースコードを直接読ませて記事を書かせようとしていたのですが、**Claudeが実際のコードとは異なる架空のプロジェクトについて記事を書いてしまう**という現象が発生しました。
+当初はプロジェクトのソースコードを直接読み込ませて記事を書かせようとしていたのですが、**Claude が入力内容を正しく把握できず、実在しない架空のプロジェクトについての記事を生成してしまう** という問題が発生しました。
 
-ソースコードだけを渡すと、AIが「こういうプロジェクトだろう」と勝手に解釈してしまい、実態と乖離した内容になってしまったのです。
-
-**解決策：** `ARTICLE_CONTEXT.md` というプロジェクト概要ファイルを用意し、**人間が意図を明示的に記述する**方式に変更しました。Claude Codeに改修を依頼し、概要ファイルをベースに記事を生成するフローに再設計しました。
-
-```markdown
-<!-- ARTICLE_CONTEXT.md の構成 -->
-## プロジェクト概要
-## 作った動機・背景
-## 技術スタック
-## 主な機能
-## 実装で工夫した点
-## 詰まったポイントと解決策
-## 感想・今後やりたいこと
+```mermaid
+flowchart LR
+    A[ソースコードを丸ごと入力] --> B[Claude API]
+    B --> C[架空のプロジェクトの記事が出力される 😱]
+    
+    D[ARTICLE_CONTEXT.md で<br/>概要を明示的に記述] --> E[Claude API]
+    E --> F[正確な記事が出力される ✅]
 ```
 
-この「AIに文脈を正しく伝える」というステップが、実は自動化の中で最も重要な部分でした。
+**解決策**: ソースコードをそのまま渡すのではなく、`ARTICLE_CONTEXT.md` に **人間が整理したプロジェクト概要** を書き、それを入力にする方式に変更しました。Claude Codeに相談しながら再設計したところ、一発で解決しました。
+
+:::message
+AIにコードを丸投げするより、「何を作ったか」「どう工夫したか」を構造化して渡す方が、精度の高い出力が得られます。
+:::
+
+### Claude Codeとの壁打ちが有効だった
+
+実装全体を通して、**Claude Codeと対話しながら設計・修正を進める**スタイルを取りました。「こういう仕組みにしたい」→「こう実装してみたけど動かない」→「ここを直して」というサイクルを素早く回せたのが良かったです。
 
 ## まとめと感想
 
-初めて個人プロジェクトとして作ったものですが、**思った以上にうまく動いてくれました**。枠組みの部分（構成、見出し、コードブロックの配置など）はかなりAIに任せて問題ないと感じています。
+### 良かった点
 
-一方で、**想定していない挙動はどこかしら出てくる**ので、最終チェックを人間が行う「半自動」の設計にしたのは正解でした。
+- **枠組みの設計はかなりAIに任せられる** — ディレクトリ構成やスクリプトの骨格はClaude Codeに作ってもらい、大幅に時短できました
+- **初プロジェクトにしてはうまくいった** — 動くものが数時間で形になったのは素直に嬉しかったです
+- **半自動のフローが丁度いい** — 完全自動化しないことで、品質担保と学びの両立ができました
 
-:::message
-実はこの記事自体も、今回作った仕組みで生成しています。メタ的ですね。
-:::
+### 注意すべき点
+
+- **想定外の挙動はどこかしら出る** — AIが文脈を取り違えるケースがあるので、人間チェックは必須です
+- **プロンプト設計が品質に直結する** — 雑に渡すと雑な記事が返ってくるので、入力の構造化は重要です
 
 ### 今後やりたいこと
 
-- **テンプレートの充実**：「○○してみた」系以外の記事パターンにも対応
-- **GitHub Actions連携**：pushしたら自動で記事生成→PRを作るワークフロー
-- **画像の自動生成**：Mermaid以外の図解やOGP画像も自動化
+- 記事テーマの自動提案機能
+- 生成記事のスコアリング（読みやすさ・技術的正確性）
+- GitHub Actions での CI/CD 連携
 
-めんどくさがりが生んだ自動化ツール、ぜひ皆さんも自分なりのワークフローを作ってみてください。アウトプットのハードルがぐっと下がりますよ。
+「記事を書くのが面倒」から始まったプロジェクトですが、**自動化の仕組みを作る過程自体がアウトプットのネタになる** という面白い循環が生まれました。めんどくさがりな人ほど、こういう仕組みづくりに向いているのかもしれません。
+
+皆さんもぜひ、日常の「めんどくさい」をClaude APIで自動化してみてください！
