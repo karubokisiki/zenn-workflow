@@ -324,6 +324,11 @@ def save_review(slug: str, review_text: str) -> Path:
     return review_path
 
 
+def sanitize_text(text: str) -> str:
+    """サロゲート文字など不正なUnicode文字を除去する"""
+    return text.encode('utf-8', errors='ignore').decode('utf-8')
+
+
 def revise_body(client: anthropic.Anthropic, body: str, user_request: str) -> str:
     """ユーザーの修正要望を反映した本文を生成して返す"""
     print("[INFO] 修正しています...")
@@ -333,16 +338,15 @@ def revise_body(client: anthropic.Anthropic, body: str, user_request: str) -> st
         system=REVISION_SYSTEM_PROMPT,
         messages=[{
             "role": "user",
-            "content": f"# 現在の記事本文\n{body}\n\n# 修正要望\n{user_request}",
+            "content": sanitize_text(f"# 現在の記事本文\n{body}\n\n# 修正要望\n{user_request}"),
         }],
     )
     return response.content[0].text.strip()
 
 
 def open_zenn_preview() -> subprocess.Popen:
-    """npx zenn preview をバックグラウンドで起動してブラウザを開く"""
+    """npx zenn preview をバックグラウンドで起動してブラウザを開く（WSL対応）"""
     import time
-    import webbrowser
     print("[INFO] Zenn プレビューを起動しています...")
     proc = subprocess.Popen(
         ['npx', 'zenn', 'preview'],
@@ -350,7 +354,12 @@ def open_zenn_preview() -> subprocess.Popen:
         stderr=subprocess.DEVNULL,
     )
     time.sleep(3)  # サーバー起動待ち
-    webbrowser.open("http://localhost:8000")
+    # WSL環境ではcmd.exe経由でブラウザを開く
+    subprocess.run(
+        ['cmd.exe', '/c', 'start', 'http://localhost:8000'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     print("[OK]   ブラウザでプレビューを開きました: http://localhost:8000")
     return proc
 
