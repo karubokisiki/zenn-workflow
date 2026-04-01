@@ -1,0 +1,10 @@
+.env
+logs/
+node_modules/
+*.log
+.next/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
