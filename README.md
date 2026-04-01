@@ -1,7 +1,7 @@
 # Zenn記事 半自動投稿ワークフロー
 
 Claude APIを使ってZenn技術記事を半自動生成するツールセットです。
-テーマを渡すだけで記事草稿を生成し、frontmatter付きでcommitまで自動化します。
+プロジェクト情報を渡すだけで記事草稿の生成・レビュー・自動修正までを一括で行います。
 
 ---
 
@@ -37,91 +37,59 @@ ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxx
 
 > APIキーは https://console.anthropic.com/ で取得できます。
 
-### 3. GitHub リポジトリを作成して push
-
-```bash
-git remote add origin https://github.com/<ユーザー名>/<リポジトリ名>.git
-git add .
-git commit -m "chore: initial zenn setup"
-git push -u origin main
-```
-
-### 4. Zenn × GitHub 連携（ブラウザ操作）
-
-1. https://zenn.dev/dashboard/deploys を開く
-2. 「GitHubからデプロイする」をクリック
-3. 作成したリポジトリを選択して連携を完了する
-
-連携後、`main` ブランチへ push するたびに Zenn へ自動反映されます。
-
 ---
 
 ## 記事の生成
 
-### 通常記事（テーマ指定）
+### 通常記事（プロジェクト指定）
+
+対象プロジェクトの `ARTICLE_CONTEXT.md` を読み取って記事を生成します。
 
 ```bash
-chmod +x generate_article.sh
-./generate_article.sh --theme "Claude APIで記事を自動生成してみた"
+python3 generate_article.py --project ../myproject
 ```
 
-テーマを省略すると対話形式で入力を求められます：
+`--project` を省略するとテーマを対話形式で入力できます：
 
 ```bash
-./generate_article.sh
+python3 generate_article.py --theme "Claude APIで記事を自動生成してみた"
 ```
 
-生成されると `articles/{slug}.md` が作成され、`feat: draft zenn article {slug}` でコミットされます。
-
----
-
-## 制作ログの記録
-
-### ログ記録を開始する
-
-```bash
-chmod +x log_session.sh
-./log_session.sh start
-```
-
-`logs/YYYYMMDD_HHMMSS_session.txt` にターミナル操作が記録されます。
-
-### ログ記録を終了する
-
-記録中のターミナルで以下を入力します：
-
-```bash
-exit
-```
-
-または別ターミナルから：
-
-```bash
-./log_session.sh stop
-```
+生成後、自動でレビュー・自動修正が適用され、Zennプレビューが起動します。
+生成された記事は `articles/{slug}.md`、レビュー結果は `reviews/review_{slug}.md` に保存されます。
 
 ---
 
 ## 制作過程記事の生成
 
-チャット履歴や実行ログから「企画・設計編」「実装・ハマり編」の2記事を自動生成します。
+git log や `ARTICLE_CONTEXT.md` を素材に制作過程記事を生成します。
 
 ```bash
-chmod +x generate_devlog_article.sh
+python3 generate_devlog_article.py --project ../myproject
 
-# チャット履歴から企画・設計編を生成
-./generate_devlog_article.sh --chat path/to/chat_log.txt
+# チャット履歴ファイルを追加素材として渡す場合
+python3 generate_devlog_article.py --project ../myproject --chat path/to/chat_log.txt
 
-# 実行ログから実装・ハマり編を生成
-./generate_devlog_article.sh --log logs/20240101_120000_session.txt
+# 実行ログを追加素材として渡す場合
+python3 generate_devlog_article.py --project ../myproject --log logs/20240101_120000_session.txt
+```
 
-# 両方同時に生成
-./generate_devlog_article.sh --chat chat.txt --log session.txt
+---
+
+## 制作ログの記録
+
+ターミナル操作を `logs/` に記録できます（`generate_devlog_article.py` の素材として使用）。
+
+```bash
+./log_session.sh start   # 記録開始
+./log_session.sh stop    # 記録終了（または記録中のターミナルで exit）
 ```
 
 ---
 
 ## ローカルプレビュー
+
+記事生成後は自動でブラウザが起動します。手動で起動する場合：
 
 ```bash
 npx zenn preview
@@ -133,7 +101,7 @@ npx zenn preview
 
 ## 記事の公開（git push）
 
-1. 生成された記事ファイル（`articles/{slug}.md`）を編集・確認する
+1. 生成された記事ファイル（`articles/{slug}.md`）を確認・編集する
 2. frontmatterの `published: false` を `published: true` に変更する
 3. コミット・プッシュする
 
@@ -143,8 +111,6 @@ git commit -m "feat: publish article {slug}"
 git push
 ```
 
-Zennと連携済みのリポジトリであれば、push後に自動で Zenn へ反映されます。
-
 ---
 
 ## ファイル構成
@@ -152,16 +118,17 @@ Zennと連携済みのリポジトリであれば、push後に自動で Zenn へ
 ```
 zenn-workflow/
 ├── setup.sh                    # 初回セットアップ
-├── generate_article.sh         # 記事生成エントリポイント
+├── generate_article.sh         # 記事生成エントリポイント（shラッパー）
 ├── generate_article.py         # 記事生成メイン処理
-├── generate_devlog_article.sh  # 制作過程記事生成エントリポイント
+├── generate_devlog_article.sh  # 制作過程記事生成エントリポイント（shラッパー）
 ├── generate_devlog_article.py  # 制作過程記事生成メイン処理
 ├── log_session.sh              # 制作ログ記録
+├── ARTICLE_CONTEXT.template.md # ARTICLE_CONTEXT.md のテンプレート
 ├── .env.example                # APIキー設定テンプレート
 ├── .env                        # APIキー（gitignore対象）
 ├── .gitignore
 ├── articles/                   # Zenn記事（自動生成）
-├── books/                      # Zenn本（手動）
+├── reviews/                    # レビュー結果（gitignore対象）
 └── logs/                       # セッションログ（gitignore対象）
 ```
 
