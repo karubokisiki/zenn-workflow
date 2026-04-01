@@ -70,31 +70,29 @@ SLUG_SYSTEM_PROMPT = """\
 
 REVIEW_SYSTEM_PROMPT = """\
 あなたはZenn記事の編集者です。
-技術記事の下書きを読んで、公開前に直したほうがいい点を洗い出し、必要なら修正文も提案してください。
+技術記事の下書きを読んで、問題点を修正した完成版を出力してください。
 
-# 目的
-- 記事としての読みやすさを上げる
-- ZennのfrontmatterとMarkdownの体裁を整える
-- 内容の重複、曖昧さ、事実関係の不自然さを減らす
-- Mermaid図やコード例があれば、配置や説明の不足も指摘する
-
-# 重点チェック項目
-1. タイトルが長すぎないか、内容に合っているか
-2. frontmatterに不足や不自然さがないか（title/emoji/type/topics/published）
-3. 見出し構成が自然か
-4. 同じ内容の繰り返しがないか
-5. 技術的に不自然な表現がないか
-6. コード例に説明不足がないか
-7. Zenn記事として読みやすい文章になっているか
+# 必ず修正するチェック項目
+1. タイトルが60字を超えている → 短縮する
+2. frontmatterのtopicsに日本語が含まれている → 英小文字に変換する
+3. 本文冒頭にfrontmatterのtitleと同内容の # 見出しがある → 削除する
+4. 見出し構成が不自然・重複している → 整理する
+5. 同じ内容の繰り返しがある → 削除する
+6. 技術的に不自然な表現・架空のコード例がある → 修正または注記を追加する
+7. Zenn記事として読みにくい文章がある → 整える
 
 # 出力形式
-- 最初に「直したほうがいい点」を箇条書きで整理
-- 次に「修正案」を具体的に提示
-- 断定できないことは断定しない
-- 不要なダメ出しで終わらず、必ず直し方も書く
+以下の形式で必ず出力すること：
+
+## 修正サマリー
+（箇条書きで修正した点を列挙）
+
+---CORRECTED ARTICLE---
+（修正済みのfrontmatter + 本文全体をそのまま出力）
 
 # 制約
 - published は false のままにすること
+- 修正サマリーと記事本文の間には必ず「---CORRECTED ARTICLE---」を入れること
 """
 
 REVISION_SYSTEM_PROMPT = """\
@@ -302,25 +300,76 @@ def write_article(file_path: Path, frontmatter_str: str, body: str) -> None:
         sys.exit(1)
 
 
-def review_article(client: anthropic.Anthropic, frontmatter_str: str, body: str) -> str:
-    """生成した記事をClaudeにレビューさせてフィードバックを返す"""
-    print("[INFO] 記事をレビューしています...")
+def auto_fix_body(body: str, fm: dict) -> tuple[str, list[str]]:
+    """ルールベースで本文を自動修正する。修正済み本文と修正ログのタプルを返す"""
+    fixes = []
+
+    # 冒頭のh1見出しがfrontmatterのtitleと重複していれば削除
+    title = fm.get('title', '')
+    lines = body.splitlines()
+    if lines and lines[0].startswith('# '):
+        h1_text = lines[0][2:].strip()
+        # タイトルと完全一致、または80%以上の文字が共通する場合に削除
+        if h1_text == title or h1_text in title or title in h1_text:
+            body = '\n'.join(lines[1:]).lstrip('\n')
+            fixes.append(f"冒頭のh1見出し「{h1_text}」を削除（frontmatterのtitleと重複）")
+
+    # Mermaidブロック内の \n をスペースに置換（リテラルの \n が残る問題）
+    def fix_mermaid_newlines(match: re.Match) -> str:
+        content = match.group(1).replace('\\n', ' ')
+        return f"```mermaid\n{content}```"
+    fixed_body = MERMAID_BLOCK_PATTERN.sub(fix_mermaid_newlines, body)
+    if fixed_body != body:
+        fixes.append("Mermaidノードラベル内の \\n をスペースに置換")
+        body = fixed_body
+
+    return body, fixes
+
+
+def review_and_rewrite(client: anthropic.Anthropic, frontmatter_str: str, body: str) -> tuple[str, str, str]:
+    """レビュー＋自動修正版を生成して返す。(修正サマリー, 修正済みfrontmatter, 修正済み本文) のタプル"""
+    print("[INFO] 記事をレビュー・自動修正しています...")
     full_article = frontmatter_str + "\n" + body
     response = client.messages.create(
         model="claude-opus-4-6",
-        max_tokens=2048,
+        max_tokens=6000,
         system=REVIEW_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": f"以下の記事をレビューしてください。\n\n---\n{full_article}\n---"}],
+        messages=[{"role": "user", "content": f"以下の記事をレビューして修正版を出力してください。\n\n{full_article}"}],
     )
-    return response.content[0].text.strip()
+    raw = response.content[0].text.strip()
+
+    # ---CORRECTED ARTICLE--- でサマリーと記事を分割
+    separator = "---CORRECTED ARTICLE---"
+    if separator in raw:
+        summary, corrected = raw.split(separator, 1)
+        corrected = corrected.strip()
+    else:
+        # セパレータがない場合は全体を修正版として扱う
+        summary = "（修正サマリーの取得に失敗しました）"
+        corrected = raw
+
+    # frontmatterと本文を分離
+    if corrected.startswith('---'):
+        parts = corrected.split('---', 2)
+        if len(parts) >= 3:
+            new_frontmatter_str = f"---{parts[1]}---\n"
+            new_body = parts[2].strip()
+        else:
+            new_frontmatter_str = frontmatter_str
+            new_body = corrected
+    else:
+        new_frontmatter_str = frontmatter_str
+        new_body = corrected
+
+    return summary.strip(), new_frontmatter_str, new_body
 
 
-def save_review(slug: str, review_text: str) -> Path:
-    """レビュー結果をファイルに保存（articles/ 外に置くことでZennに記事として認識されないようにする）"""
+def save_review(slug: str, summary: str) -> Path:
+    """修正サマリーをファイルに保存（articles/ 外に置くことでZennに記事として認識されないようにする）"""
     reviews_dir = Path('reviews')
     reviews_dir.mkdir(exist_ok=True)
     review_path = reviews_dir / f"review_{slug}.md"
-    review_path.write_text(f"# レビュー: {slug}\n\n{review_text}", encoding='utf-8')
+    review_path.write_text(f"# レビューサマリー: {slug}\n\n{summary}", encoding='utf-8')
     return review_path
 
 
@@ -447,24 +496,31 @@ def main():
     # 9. ファイル作成
     file_path = create_article_file(slug)
 
-    # 10. ファイル書き込み
-    write_article(file_path, frontmatter_str, body)
-    print(f"[OK]   記事を書き込みました: {file_path}")
+    # 10. ルールベース自動修正（h1削除・Mermaid \n除去）
+    body, rule_fixes = auto_fix_body(body, fm)
+    if rule_fixes:
+        print("[INFO] ルールベース自動修正を適用しました:")
+        for fix in rule_fixes:
+            print(f"  - {fix}")
 
-    # 11. 自動レビュー
+    # 11. AIレビュー＋自動修正
+    review_path = None
     try:
-        review_text = review_article(client, frontmatter_str, body)
-        review_path = save_review(slug, review_text)
+        summary, frontmatter_str, body = review_and_rewrite(client, frontmatter_str, body)
+        review_path = save_review(slug, summary)
         print("")
         print("=" * 50)
-        print("  レビュー結果")
+        print("  修正サマリー")
         print("=" * 50)
-        print(review_text)
+        print(summary)
         print("")
-        print(f"[OK]   レビューを保存しました: {review_path}")
+        print(f"[OK]   サマリーを保存しました: {review_path}")
     except anthropic.APIError as e:
         print(f"[WARN] レビュー中にAPI呼び出しが失敗しました: {e}")
-        review_path = None
+
+    # 12. 修正済み記事をファイルに書き込み
+    write_article(file_path, frontmatter_str, body)
+    print(f"[OK]   修正済み記事を書き込みました: {file_path}")
 
     # 12. Zenn プレビュー起動（修正ループ前にブラウザで確認できるようにする）
     preview_proc = None
